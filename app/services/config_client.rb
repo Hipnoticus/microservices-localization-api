@@ -18,8 +18,9 @@ class ConfigClient
     end
 
     # Parse credentials from URL: http://user:pass@host:port
-    username = 'configUser'
-    password = 'configPassword'
+    # Credentials only from the URI, no built-in default
+    username = nil
+    password = nil
     base_url = config_uri
 
     if config_uri.include?('@')
@@ -34,12 +35,9 @@ class ConfigClient
     url = "#{base_url}/#{APP_NAME}/#{PROFILE}"
     puts "[ConfigClient] Fetching config from #{url}"
 
-    response = HTTParty.get(
-      url,
-      basic_auth: { username: username, password: password },
-      headers: { 'Accept' => 'application/json' },
-      timeout: 10
-    )
+    options = { headers: { 'Accept' => 'application/json' }, timeout: 10 }
+    options[:basic_auth] = { username: username, password: password } if username
+    response = HTTParty.get(url, options)
 
     if response.code == 200
       config = parse_config(response.parsed_response)
