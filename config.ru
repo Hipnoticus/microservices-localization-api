@@ -1,3 +1,4 @@
+require_relative 'app/telemetry'
 require_relative 'app'
 require_relative 'app/middleware/internal_auth'
 
