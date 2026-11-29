@@ -5,11 +5,11 @@ require 'json'
 
 # Syncs country/state/city data from public APIs
 # Sources:
-#   - Countries: REST Countries API (https://restcountries.com)
+#   - Countries: dr5hn/countries-states-cities-database (GitHub; REST Countries until 2026-11-28)
 #   - Brazilian states/cities: IBGE API (https://servicodados.ibge.gov.br)
 #   - International states: dr5hn/countries-states-cities-database (GitHub)
 class DataSyncService
-  RESTCOUNTRIES_URL = 'https://restcountries.com/v3.1/all?fields=name,cca2,cca3,idd,currencies,region,subregion,flag'
+  COUNTRIES_JSON_URL = 'https://raw.githubusercontent.com/dr5hn/countries-states-cities-database/master/json/countries.json'
   IBGE_STATES_URL = 'https://servicodados.ibge.gov.br/api/v1/localidades/estados?orderBy=nome'
   IBGE_CITIES_URL = 'https://servicodados.ibge.gov.br/api/v1/localidades/estados/%s/municipios?orderBy=nome'
   # Comprehensive states JSON from dr5hn GitHub (reliable, updated regularly)
@@ -28,39 +28,73 @@ class DataSyncService
     'Arniqueira'
   ].freeze
 
+  STEPS = %i[sync_countries sync_brazilian_states_and_cities sync_df_administrative_regions
+             sync_international_states sync_international_cities].freeze
+
+  # Each step runs even when an earlier one fails, so one broken source no longer stops the rest.
   def self.sync_all
-    sync_countries
-    sync_brazilian_states_and_cities
-    sync_df_administrative_regions
-    sync_international_states
-    sync_international_cities
-    puts "[DataSync] Sync complete at #{Time.now}"
+    failed = STEPS.reject do |step|
+      send(step)
+      true
+    rescue StandardError => e
+      puts "[DataSync] #{step} failed: #{e.class}: #{e.message}"
+      false
+    end
+    puts "[DataSync] Sync complete at #{Time.now}#{failed.empty? ? '' : " (failed: #{failed.join(', ')})"}"
   end
 
+  # Maps one dr5hn country entry onto Country fields; nil when it has no ISO alpha-2 code.
+  # phonecode comes as "55", "1" or "1-684"; stored as "+55", "+1", "+1684" (as before).
+  def self.country_attributes(c)
+    return nil unless c.is_a?(Hash)
+
+    code = c['iso2'].to_s.upcase
+    return nil unless code.length == 2
+
+    digits = c['phonecode'].to_s.gsub(/\D/, '')
+    name = c['name'].to_s
+    {
+      code: code,
+      code3: c['iso3'].to_s,
+      name: name,
+      native_name: c['native'].to_s.empty? ? name : c['native'].to_s,
+      phone_code: digits.empty? ? '' : "+#{digits}",
+      currency: c['currency'].to_s,
+      region: c['region'].to_s,
+      subregion: c['subregion'].to_s,
+      flag_emoji: c['emoji'].to_s
+    }
+  end
+
+  # REST Countries took v1-v4 down in November 2026 (every call answers 200 with
+  # {"success":false,...}; v5 needs an account and API key), and iterating that Hash raised
+  # "no implicit conversion of String into Integer", which also stopped the states and cities sync.
+  # Countries now come from the same dr5hn database as the states (no key). A record that already
+  # exists keeps its name and native name: they came from REST Countries, other code matches cities
+  # by them (CountriesNow), and the forms show them. 2026-11-28
   def self.sync_countries
-    puts '[DataSync] Syncing countries from REST Countries API...'
-    response = HTTParty.get(RESTCOUNTRIES_URL, timeout: 30)
-    return puts '[DataSync] Failed to fetch countries' unless response.success?
+    puts '[DataSync] Syncing countries from dr5hn database...'
+    response = HTTParty.get(COUNTRIES_JSON_URL, timeout: 60)
+    return puts "[DataSync] Failed to fetch countries: HTTP #{response.code}" unless response.success?
 
     data = JSON.parse(response.body)
+    return puts '[DataSync] Countries response is not a list, skipping countries' unless data.is_a?(Array)
+
     count = 0
-
     data.each do |c|
-      code = c['cca2']
-      next unless code && code.length == 2
+      attrs = country_attributes(c)
+      next unless attrs
 
-      phone_code = c.dig('idd', 'root').to_s + (c.dig('idd', 'suffixes')&.first || '')
-      currency = c['currencies']&.keys&.first || ''
-
-      Country.find_or_initialize_by(code: code).tap do |country|
-        country.code3 = c['cca3']
-        country.name = c.dig('name', 'common') || ''
-        country.native_name = c.dig('name', 'nativeName')&.values&.first&.dig('common') || country.name
-        country.phone_code = phone_code
-        country.currency = currency
-        country.region = c['region'] || ''
-        country.subregion = c['subregion'] || ''
-        country.flag_emoji = c['flag'] || ''
+      Country.find_or_initialize_by(code: attrs[:code]).tap do |country|
+        keep_names = country.persisted? && !country.name.to_s.empty?
+        country.code3 = attrs[:code3]
+        country.name = attrs[:name] unless keep_names
+        country.native_name = attrs[:native_name] unless keep_names && !country.native_name.to_s.empty?
+        country.phone_code = attrs[:phone_code]
+        country.currency = attrs[:currency]
+        country.region = attrs[:region]
+        country.subregion = attrs[:subregion]
+        country.flag_emoji = attrs[:flag_emoji]
         country.save!
         count += 1
       end
